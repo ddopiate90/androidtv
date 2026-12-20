@@ -25,11 +25,12 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 70
     env:
-      ORIGIN_BUILD: ${{ runner.temp }}/origin-build
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
       SB_CRASH_URL: ''
       SB_PREVIEW_LIB: '0'
     steps:
+      - name: Set workspace location
+        run: echo "ORIGIN_BUILD=$RUNNER_TEMP/origin-build" >> "$GITHUB_ENV"
       - name: Checkout public fork
         uses: actions/checkout@v4
         with:
