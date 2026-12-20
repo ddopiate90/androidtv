@@ -70,7 +70,7 @@ static void rebuild(void) {
   const Stream *sel = S.idx < S.n ? S.items[S.idx] : NULL; int selKind = S.idx < S.n ? S.kind[S.idx] : 0; double now = app_now();
   int n = 0; double nw[MAXITEMS];
   for (int g = 0; g < S.ng && n < MAXITEMS - 1; g++) { if (!S.groups[g].n) continue; if (S.filter >= 0 && g != S.filter) continue;
-    int lim = S.filter >= 0 || S.groups[g].n < PER_ALL ? S.groups[g].n : PER_ALL;
+    int lim = S.filter >= 0 || live_type(S.type) || S.groups[g].n < PER_ALL ? S.groups[g].n : PER_ALL;
     for (int i = 0; i < lim && n < MAXITEMS - 1; i++) { const Stream *s = &S.groups[g].items[i]; S.items[n] = s; S.itemGroup[n] = g; S.kind[n] = S.groups[g].resume ? R_RESUME : R_PLAIN;
       nw[n] = was_seen(s) ? 0 : now; n++; } } /* rows new to the list fade in (never pop) */
   /* best stream on: the pick for this TV right after the resume row */
@@ -450,3 +450,4 @@ static void draw(void) {
   gfx_offset_pop(); gfx_opacity_pop();
 }
 /* movie streams minimised (opened, then closed with Left/Back): hint how to bring them back */
+

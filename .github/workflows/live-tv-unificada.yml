@@ -101,8 +101,8 @@ jobs:
           grep -F 'app.stremioorigin.tv.unifiedtv.apk' apk-manifest.txt
           if grep -F '"app.stremioorigin.tv.apk"' apk-manifest.txt; then echo "Conflicting original provider authority"; exit 1; fi
           mkdir -p deliver
-          cp "$APK" deliver/Live-TV-Unificada-v0.1.1-test.apk
-          (cd deliver && shasum -a 256 Live-TV-Unificada-v0.1.1-test.apk > SHA256SUMS.txt)
+          cp "$APK" deliver/Live-TV-Unificada-v0.2-test.apk
+          (cd deliver && shasum -a 256 Live-TV-Unificada-v0.2-test.apk > SHA256SUMS.txt)
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
@@ -110,3 +110,4 @@ jobs:
           path: deliver/
           retention-days: 7
           if-no-files-found: error
+

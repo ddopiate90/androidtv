@@ -40,7 +40,7 @@
 typedef struct { char name[96]; const LiveCh **p; LiveCh *own; int n; } Tab; /* p: the tab's channels (pointing at the catalogs', or at own: the pinned and recent ones) */
 static struct {
   int open, inPlayer, zone; /* zone 0 the grid, 1 the tabs */ Tab tab[MAXTAB]; int ntab, cur, idx; double focusAt, openAt; int tunedFor; char playing[SB_ID];
-  int liveN; unsigned liveRevision; Tween a, gridY, tabX, ring; Timer1 swap; double introAt; /* introAt: the switch-on, opened from Home */ int okDown, holdFired; double okAt; /* over the picture: OK held on a channel (the player's keys come here) */ int ptrHold; float tabPx[MAXTAB], tabW[MAXTAB]; int partial; Tween selX, selW; int selSet; int leaving; double leaveAt; /* leaving: a channel picked from Home, the hub stays until the player's art covers it */ /* sel: the chosen tab's pill, gliding */
+  int liveN; unsigned liveRevision, reachRevision; double listAt; int checked, scanTotal; Tween a, gridY, tabX, ring; Timer1 swap; double introAt; /* introAt: the switch-on, opened from Home */ int okDown, holdFired; double okAt; /* over the picture: OK held on a channel (the player's keys come here) */ int ptrHold; float tabPx[MAXTAB], tabW[MAXTAB]; int partial; Tween selX, selW; int selSet; int leaving; double leaveAt; /* leaving: a channel picked from Home, the hub stays until the player's art covers it */ /* sel: the chosen tab's pill, gliding */
 } H;
 /* each tile's colours, from its logo (once it is in) */
 typedef struct { char url[512]; uint32_t c1, c2; int ok; double at; } Tint; /* at: when its colours were found (they fade in from then) */
@@ -67,34 +67,33 @@ static const char *art_of(const LiveCh *it) { return it->logo[0] ? it->logo : it
 
 /* ---- the tabs ---- */
 static void tab_free(Tab *t) { free(t->p); free(t->own); memset(t, 0, sizeof *t); }
-static Tab *tab_new(const char *name, int n) { if (H.ntab >= MAXTAB || n <= 0) return NULL; Tab *t = &H.tab[H.ntab]; memset(t, 0, sizeof *t); t->p = malloc(sizeof(LiveCh *) * (size_t)n); if (!t->p) return NULL; snprintf(t->name, sizeof t->name, "%s", name); H.ntab++; return t; }
+static Tab *tab_new(const char *name, int n) { if (H.ntab >= MAXTAB || n < 0) return NULL; if (!n) n = 1; Tab *t = &H.tab[H.ntab]; memset(t, 0, sizeof *t); t->p = malloc(sizeof(LiveCh *) * (size_t)n); if (!t->p) return NULL; snprintf(t->name, sizeof t->name, "%s", name); H.ntab++; return t; }
 static void tab_items(const char *name, const ItemList *l) { /* the pinned or recent ones: their own small copies */
-  Tab *t = tab_new(name, l->n); if (!t) return; t->own = malloc(sizeof(LiveCh) * (size_t)l->n); if (!t->own) { H.ntab--; free(t->p); return; }
+  if (!l->n) return; Tab *t = tab_new(name, l->n); if (!t) return; t->own = malloc(sizeof(LiveCh) * (size_t)l->n); if (!t->own) { H.ntab--; free(t->p); return; }
   for (int i = 0; i < l->n; i++) { LiveCh *c = &t->own[i]; memset(c, 0, sizeof *c); snprintf(c->id, sizeof c->id, "%s", l->items[i].id); snprintf(c->type, sizeof c->type, "%s", l->items[i].type); snprintf(c->name, sizeof c->name, "%s", l->items[i].name);
-    snprintf(c->logo, sizeof c->logo, "%s", l->items[i].logo); snprintf(c->poster, sizeof c->poster, "%s", l->items[i].poster[0] ? l->items[i].poster : l->items[i].background); t->p[t->n++] = c; } }
+    snprintf(c->logo, sizeof c->logo, "%s", l->items[i].logo); snprintf(c->poster, sizeof c->poster, "%s", l->items[i].poster[0] ? l->items[i].poster : l->items[i].background); if (live_reach(c->id) <= 0) continue;
+    int dup = 0; for (int j = 0; j < t->n; j++) if (live_channels_same(t->p[j], c)) { dup = 1; break; }
+    if (!dup) t->p[t->n++] = c;
+  } if (!t->n) { tab_free(t); H.ntab--; } }
 static int cmp_name(const void *a, const void *b) { return strcasecmp((*(const LiveCh *const *)a)->name, (*(const LiveCh *const *)b)->name); }
-static const char *short_name(const char *t, char *buf, size_t cap) { /* "TvVoo • Italia · tv" -> "TvVoo • Italia" */
-  snprintf(buf, cap, "%s", t); char *c = strstr(buf, " · "); if (c) *c = 0; return buf; }
 static void build(void) {
   char keepTab[96] = "", keepId[SB_ID] = ""; if (H.ntab && H.cur < H.ntab) { snprintf(keepTab, sizeof keepTab, "%s", H.tab[H.cur].name); if (H.idx < H.tab[H.cur].n) snprintf(keepId, sizeof keepId, "%s", H.tab[H.cur].p[H.idx]->id); }
   for (int i = 0; i < H.ntab; i++) tab_free(&H.tab[i]); H.ntab = 0;
   int tot = 0; for (int c = 0; c < live_catalogs(); c++) { int n = live_catalog(c, NULL, NULL); if (n > 0) tot += n; }
   Tab *all = tab_new(T("All channels"), tot);
   if (all) {
-    all->own = malloc(sizeof(LiveCh) * (size_t)tot);
+    all->own = malloc(sizeof(LiveCh) * (size_t)(tot ? tot : 1));
     if (!all->own) { tab_free(all); H.ntab--; all = NULL; }
-    else { all->n = live_unique_channels(all->own, tot); for (int i = 0; i < all->n; i++) all->p[i] = &all->own[i]; }
+    else { all->n = live_verified_channels(all->own, live_unique_channels(all->own, tot));
+      for (int i = 0; i < all->n; i++) all->p[i] = &all->own[i];
+      qsort(all->p, (size_t)all->n, sizeof(LiveCh *), cmp_name); }
   }
-  int allAt = all ? H.ntab - 1 : -1;
   ItemList p; if (live_pins(&p)) tab_items(T("Favorites"), &p); itemlist_clear(&p);
   ItemList r; if (live_recent(&r)) tab_items(T("Recent"), &r); itemlist_clear(&r);
-  for (int c = 0; c < live_catalogs(); c++) { const char *tt; const LiveCh *ch; char b[96]; int n = live_catalog(c, &tt, &ch); if (n <= 0) continue; Tab *t = tab_new(short_name(tt, b, sizeof b), n); if (t) {
-    t->own = malloc(sizeof(LiveCh) * (size_t)n);
-    if (!t->own) { tab_free(t); H.ntab--; continue; }
-    memcpy(t->own, ch, sizeof(LiveCh) * (size_t)n); for (int i = 0; i < n; i++) t->p[t->n++] = &t->own[i];
-  } }
-  if (allAt >= 0 && H.tab[allAt].n > 1) { Tab *az = tab_new("A–Z", H.tab[allAt].n); if (az) { memcpy(az->p, H.tab[allAt].p, sizeof(LiveCh *) * (size_t)H.tab[allAt].n); az->n = H.tab[allAt].n; qsort(az->p, (size_t)az->n, sizeof(LiveCh *), cmp_name); } }
-  H.liveN = tot; H.liveRevision = live_catalog_revision();
+  /* Only the unified, alphabetic list is browsable; raw addon catalogs are
+     still retained in core for routing, never exposed as duplicate grids. */
+  H.liveN = tot; H.liveRevision = live_catalog_revision(); H.reachRevision = live_reach_revision();
+  H.checked = live_scan_progress(&H.scanTotal); H.listAt = app_now();
   H.cur = 0; H.idx = 0; for (int i = 0; i < H.ntab; i++) if (keepTab[0] && !strcmp(H.tab[i].name, keepTab)) H.cur = i;
   if (keepId[0] && H.cur < H.ntab) for (int i = 0; i < H.tab[H.cur].n; i++) if (!strcmp(H.tab[H.cur].p[i]->id, keepId)) { H.idx = i; break; }
   if (!keepId[0] && H.playing[0] && H.cur < H.ntab) for (int i = 0; i < H.tab[H.cur].n; i++) if (!strcmp(H.tab[H.cur].p[i]->id, H.playing)) { H.idx = i; break; } /* opened over a channel: on it */
@@ -182,11 +181,12 @@ static void tab_pick(int i, int b) { (void)b; if (!H.open || i >= H.ntab) return
 void hub_tick(float dt) {
   tween_tick(&H.a, dt); tween_tick(&H.gridY, dt); tween_tick(&H.tabX, dt); timer_tick(&H.swap, dt);
   if (!H.open) return;
+  if (!H.leaving) live_scan_catalog();
   if (H.okDown && !H.holdFired && H.open && app_hold_k(H.okAt) >= 1) { H.holdFired = 1; H.okDown = 0; open_streams(); return; }
   if (H.leaving && lpk_can_return(H.tab[H.cur].n > H.idx ? H.tab[H.cur].p[H.idx]->id : "")) H.leaving = 0; /* grown from its preview: the hub stays under it, its box to come back to */
   if (H.leaving && player_open() && (player_art_full() || app_now() - H.leaveAt > 3)) { H.leaving = 0; } /* covered by the player: it stays under it, so Back from the channel comes back here */
   else if (H.leaving && !player_open() && app_now() - H.leaveAt > 0.4) { H.leaving = 0; H.a.v = 0; tween_set(&H.a, 0); hub_close(); return; } /* (the channel did not open: gone, as before) */
-  { int tot = 0; for (int c = 0; c < live_catalogs(); c++) { int n = live_catalog(c, NULL, NULL); if (n > 0) tot += n; } if (tot != H.liveN || H.liveRevision != live_catalog_revision()) build(); } /* the catalogs came in */
+  { int tot = 0; for (int c = 0; c < live_catalogs(); c++) { int n = live_catalog(c, NULL, NULL); if (n > 0) tot += n; } if (tot != H.liveN || H.liveRevision != live_catalog_revision() || (app_now() - H.listAt > 0.8 && H.reachRevision != live_reach_revision()) || app_now() - H.listAt > 5) build(); } /* the catalogs came in */
   int row = H.idx / COLS; if (!H.ptrHold) tween_to(&H.gridY, -row * PITCH, 0.28f, EASE_ROW); /* the focused row right under the pills (the one above gone, never half under them) */
   { const LiveCh *f = focused(); if (H.inPlayer && f && H.zone == 0 && strcmp(f->id, H.playing) && !live_reach(f->id) && app_now() - H.focusAt > 0.6 && !live_card()->tuning) { Item it; live_item(f, &it); live_peek(&it); } }
   /* (over a channel: OK switches to another; from Home: the preview box plays the focused one, see hub_draw_body) */
@@ -370,8 +370,14 @@ static void hub_draw_body(void) {
       if (!hskip("tiles")) tile(l->p[i], x, y, isf, k, H.inPlayer ? !strcmp(l->p[i]->id, H.playing) : !strcmp(l->p[i]->id, lpk_full_id()));
       gfx_offset_pop(); gfx_opacity_pop(); hit_add(x, y, TW, TH, tile_focus, NULL, i, 0); } }
   { static XLine xl; static WlSlot ws; static unsigned gen; static int had; int empty = !l || !l->n; if (had && empty) gen++; had = !empty; /* (a light line over it while the list comes, core/waitlines) */
-    if (empty) xline_draw_w(&xl, xline_wait(&ws, gen, T("Loading channels…"), 1, WL_LIVE, WL_ACT_NONE, 0), SB_W / 2, GRID_TOP + 80, 27, 600, 0, WHITE_A(170), 0, ALIGN_CENTER); else xl.cur[0] = xl.old[0] = 0; }
+    if (empty && H.scanTotal > 0 && H.checked >= H.scanTotal) {
+      text_draw(T("No streams found."), SB_W / 2, GRID_TOP + 80, 27, 600, WHITE_A(170), 0, 0, ALIGN_CENTER);
+    } else if (empty) {
+      char msg[128]; snprintf(msg, sizeof msg, "%s %d/%d", T("Loading channels…"), H.checked, H.scanTotal);
+      xline_draw_w(&xl, xline_wait(&ws, gen, msg, 1, WL_LIVE, WL_ACT_NONE, 0), SB_W / 2, GRID_TOP + 80, 27, 600, 0, WHITE_A(170), 0, ALIGN_CENTER);
+    } else xl.cur[0] = xl.old[0] = 0; }
   gfx_clip_pop();
   if (out) { gfx_offset_pop(); gfx_scale_pop(); }
   gfx_opacity_pop();
 }
+

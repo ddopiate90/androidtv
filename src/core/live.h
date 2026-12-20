@@ -25,6 +25,11 @@ void live_refresh(int force);                /* the live catalogs asked again (a
 typedef struct { char id[SB_ID], type[16]; } LiveAlias;
 unsigned live_catalog_revision(void);
 int live_unique_channels(LiveCh *out, int cap);
+int live_verified_channels(LiveCh *list, int n);
+int live_channels_same(const LiveCh *a, const LiveCh *b);
+unsigned live_reach_revision(void);
+void live_scan_catalog(void);
+int live_scan_progress(int *total);
 int live_aliases(const char *base, const char *query, const char *type, const char *id, LiveAlias *out, int cap);
 int live_check_source(const Stream *source); /* worker thread only; direct HTTP media probe */
 int live_same_source(const Stream *a, const Stream *b);
@@ -67,3 +72,4 @@ int  live_pins(ItemList *out);               /* the pinned channels, newest pin 
 int  live_recent(ItemList *out);             /* the channels played in the last 30 days, latest first */
 int  live_share_text(char *out, size_t cap); /* Share logs' live block: the catalogs and their channels, the hub and the preview, the last 5 tunes and how each went */
 #endif
+

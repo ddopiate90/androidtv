@@ -23,6 +23,7 @@ int live_type(const char *type) { return type && (!strcmp(type, "tv") || !strcmp
 #define MAXCAT 64
 /* a channel kept small (thousands of them: a full card's fields would be megabytes), made into a card when it is used */
 static struct { CatalogDef def; LiveCh *ch; int n, cap, skip; } cats[MAXCAT]; /* skip: where the next page starts */ static int ncat; static unsigned catGen, catalogRevision; static double catAt = -1e9;
+static void reach_invalidate(void);
 static double now_s(void) { return SDL_GetTicks() / 1000.0; }
 #define MAXCH 1000 /* channels kept per catalog */
 static void ch_of(const Item *it, LiveCh *c) { snprintf(c->id, sizeof c->id, "%s", it->id); snprintf(c->type, sizeof c->type, "%s", it->type); snprintf(c->name, sizeof c->name, "%s", it->name);
@@ -59,7 +60,7 @@ void live_refresh(int force) {
   static CatalogDef all[128]; static unsigned lastSig; int n = sb_home_defs(all, 128), k = 0;
   unsigned sig = 2166136261u; for (int i = 0; i < n; i++) if (live_type(all[i].type)) for (const char *p = all[i].url; *p; p++) sig = (sig ^ (unsigned char)*p) * 16777619u; /* (the live catalogs the addons offer now) */
   if (!force && now_s() - catAt < 600 && sig == lastSig) return; /* (asked again every 10 minutes, or at once when the addons changed: one turned off or removed takes its channels with it) */
-  lastSig = sig; catAt = now_s(); catGen++; catalogRevision++;
+  if (sig != lastSig) reach_invalidate(); lastSig = sig; catAt = now_s(); catGen++; catalogRevision++;
   for (int i = 0; i < n && k < MAXCAT; i++) if (live_type(all[i].type)) {
     if (k >= ncat || strcmp(cats[k].def.url, all[i].url)) cats[k].n = 0;
     cats[k].def = all[i]; if (ncat < k + 1) ncat = k + 1; /* (a cached answer comes back at once, inside the call) */ sb_catalog_url(all[i].url, all[i].type, 500, on_cat, ctok(k)); k++; }
@@ -98,7 +99,7 @@ static void name_key(const char *n, char *k, size_t cap) {
   size_t o = 0;
   for (; *n && o + 1 < cap; n++) {
     unsigned char c = (unsigned char)*n;
-    if (c == ' ' || c == '\t' || c == '.' || c == '-' || c == '_' || c == '(' || c == ')' || c == '[' || c == ']') continue;
+    if (c == ' ' || c == '\t' || c == '.' || c == '-' || c == '_' || c == '(' || c == ')' || c == '[' || c == ']' || c == '|' || c == ':' || c == '/') continue;
     if (c == 0xc3 && n[1]) {
       unsigned char d = (unsigned char)n[1], folded = 0;
       if ((d >= 0x80 && d <= 0x85) || (d >= 0xa0 && d <= 0xa5)) folded = 'a';
@@ -113,8 +114,11 @@ static void name_key(const char *n, char *k, size_t cap) {
     k[o++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
   }
   k[o] = 0;
-  static const char *const tag[] = { "fhd", "uhd", "hd", "4k", "sd" };
-  for (int i = 0; i < 5; i++) { size_t l = strlen(tag[i]); if (o > l && !strcmp(k + o - l, tag[i])) { k[o - l] = 0; break; } }
+  static const char *const tag[] = { "offline", "offair", "foradoar", "semsinal", "1080p", "720p", "2160p", "480p", "fhd", "uhd", "hd", "4k", "sd" };
+  int changed;
+  do { changed = 0; for (size_t i = 0; i < sizeof tag / sizeof tag[0]; i++) {
+    size_t l = strlen(tag[i]); if (o > l && !strcmp(k + o - l, tag[i])) { o -= l; k[o] = 0; changed = 1; break; }
+  } } while (changed);
 }
 unsigned live_catalog_revision(void) { return catalogRevision; }
 
@@ -144,6 +148,18 @@ int live_unique_channels(LiveCh *out, int cap) {
     out[n] = *ch; slots[h] = ++n;
   }
   free(slots); return n;
+}
+int live_channels_same(const LiveCh *a, const LiveCh *b) {
+  char ka[SB_ID + 24], kb[SB_ID + 24];
+  unified_key(a, ka, sizeof ka); unified_key(b, kb, sizeof kb);
+  return !strcmp(ka, kb);
+}
+/* Only verified channels get tiles. Unknown and negative checks remain candidates
+   for the bounded background scanner, not entries in the visible grid. */
+int live_verified_channels(LiveCh *list, int n) {
+  int k = 0;
+  for (int i = 0; i < n; i++) if (live_reach(list[i].id) > 0) list[k++] = list[i];
+  return k;
 }
 int live_aliases(const char *base, const char *query, const char *type, const char *id, LiveAlias *out, int cap) {
   if (!base || !query || !type || !id || !out || cap <= 0) return 0;
@@ -182,9 +198,9 @@ int live_band(ItemList *out) {
   ItemList p, r; live_pins(&p); live_recent(&r); int cap = 1 + BAND_MAX; /* 15 channels at most: the favourites, then the recent, then some to discover */
   out->items = calloc((size_t)cap, sizeof(Item)); if (!out->items) { itemlist_clear(&p); itemlist_clear(&r); return 0; }
   Item *a = &out->items[out->n++]; snprintf(a->id, sizeof a->id, "%s", LIVE_ALL_ID); snprintf(a->type, sizeof a->type, "tv"); snprintf(a->name, sizeof a->name, "%s", T("All channels"));
-  for (int i = 0; i < p.n && out->n < cap; i++) out->items[out->n++] = p.items[i];
-  int pinsEnd = out->n; for (int i = 0; i < r.n && out->n < cap; i++) if (!has_id(out, r.items[i].id) && !has_name(out, 1, r.items[i].name)) { out->items[out->n++] = r.items[i]; } (void)pinsEnd; /* (each channel once; the pinned are there as pinned) */
-  for (int k = 0; out->n < cap && k < 40; k++) for (int c = 0; c < ncat && out->n < cap; c++) if (k < cats[c].n && !has_id(out, cats[c].ch[k].id) && !has_name(out, 1, cats[c].ch[k].name)) { live_item(&cats[c].ch[k], &out->items[out->n++]); } /* (the catalogs take turns; a channel already there, by its name, left out) */
+  for (int i = 0; i < p.n && out->n < cap; i++) if (live_reach(p.items[i].id) > 0 && !has_name(out, 1, p.items[i].name)) out->items[out->n++] = p.items[i];
+  int pinsEnd = out->n; for (int i = 0; i < r.n && out->n < cap; i++) if (live_reach(r.items[i].id) > 0 && !has_id(out, r.items[i].id) && !has_name(out, 1, r.items[i].name)) { out->items[out->n++] = r.items[i]; } (void)pinsEnd; /* (each channel once; the pinned are there as pinned) */
+  for (int k = 0; out->n < cap && k < 40; k++) for (int c = 0; c < ncat && out->n < cap; c++) if (k < cats[c].n && live_reach(cats[c].ch[k].id) > 0 && !has_id(out, cats[c].ch[k].id) && !has_name(out, 1, cats[c].ch[k].name)) { live_item(&cats[c].ch[k], &out->items[out->n++]); } /* (the catalogs take turns; a channel already there, by its name, left out) */
   itemlist_clear(&p); itemlist_clear(&r); out->total = out->n; return out->n;
 }
 /* ---- the line-up (kept small, as the catalogs) ---- */
@@ -217,7 +233,17 @@ static int waitPic; static double waitAt; /* waitPic: handed to the player; the 
 static void switch_tick(void) { if (!SW.on || SDL_GetTicks() / 1000.0 < SW.at) return; SW.on = 0; player_quiet_next(); app_play(&SW.s, SW.it.type, SW.it.id, SW.it.id, 0); player_title_hint(&SW.it); hub_playing(SW.it.id); card.tuning = 1; waitPic = 1; waitAt = SDL_GetTicks() / 1000.0; } /* (the pill tunes on until the new picture runs) */
 static struct { char id[SB_ID]; int st; Stream s; } PK;
 /* what was last found of a channel's streams (1 one sends a picture, -1 none does), kept ten minutes */
-static struct { char id[SB_ID]; int st; double at; } RC[128]; static int rcNext;
+#define REACH_CAP 16384
+static struct { char id[SB_ID]; int st; double at; unsigned gen; } RC[REACH_CAP];
+static unsigned reachRevision, reachGeneration = 1;
+unsigned live_reach_revision(void) { return reachRevision; }
+static unsigned reach_slot(const char *id) {
+  unsigned start = unified_hash(id) & (REACH_CAP - 1), k = start;
+  do { if (RC[k].gen != reachGeneration || !strcmp(RC[k].id, id)) return k;
+    k = (k + 1) & (REACH_CAP - 1);
+  } while (k != start);
+  return start;
+}
 /* the stream that sent a picture, per channel (the background check's, the preview's, the player's): a preview asked
    for a channel found live opens that one at once instead of trying its streams again from the first (dead ones ahead of
    it ran the search out of time: "off air" on a channel that plays). Kept 3 minutes, as the live mark */
@@ -226,8 +252,14 @@ static void found_set(const char *id, const Stream *st) { int k = -1; for (int i
   snprintf(FS[k].id, sizeof FS[k].id, "%s", id); FS[k].s = *st; FS[k].at = now_s(); }
 static int found_get(const char *id, Stream *out) { for (int i = 0; i < 24; i++) if (FS[i].id[0] && !strcmp(FS[i].id, id)) { if (now_s() - FS[i].at > 180) return 0; *out = FS[i].s; return 1; } return 0; }
 void live_found_drop(const char *id) { if (id) for (int i = 0; i < 24; i++) if (!strcmp(FS[i].id, id)) FS[i].id[0] = 0; }
-static void reach_set(const char *id, int st) { int k = -1; for (int i = 0; i < 128; i++) if (!strcmp(RC[i].id, id)) { k = i; break; } if (k < 0) { k = rcNext; rcNext = (rcNext + 1) % 128; }
-  snprintf(RC[k].id, sizeof RC[k].id, "%s", id); RC[k].st = st; RC[k].at = now_s(); } /* the preview's channel: 0 looking, 1 found (s), -1 none sends a picture */
+static void reach_invalidate(void) { reachGeneration++; reachRevision++; }
+static void reach_set(const char *id, int st) {
+  if (!id || !*id) return;
+  unsigned k = reach_slot(id);
+  if (live_reach(id) != st) reachRevision++;
+  snprintf(RC[k].id, sizeof RC[k].id, "%s", id);
+  RC[k].gen = reachGeneration; RC[k].st = st; RC[k].at = now_s();
+} /* the preview's channel: 0 looking, 1 found (s), -1 none sends a picture */
 const LiveCard *live_card(void) { return &card; }
 /* a check's read: up to lim bytes (a playlist whole, 32 KB; a segment's first bytes); eff: the address it came from
    after its redirects, what a playlist's relative names are joined to (joined to the first address, a short link's
@@ -250,7 +282,7 @@ static void resolve(const char *base, const char *ref, char *out, size_t cap) {
    text (a page, an error, "Access denied", a token message), 1 something else binary (let through, as before) */
 static int media_kind(const unsigned char *d, size_t n) {
   if (!n) return 0;
-  if (d[0] == 0x47 || (n > 188 && d[188] == 0x47)) return 2;                                   /* MPEG-TS */
+  if ((n > 376 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47) || (n > 388 && d[4] == 0x47 && d[196] == 0x47 && d[388] == 0x47)) return 2;                                   /* MPEG-TS */
   if (n >= 3 && !memcmp(d, "ID3", 3)) return 2;                                                 /* AAC behind an ID3 tag */
   if (n >= 2 && d[0] == 0xff && (d[1] & 0xf0) == 0xf0) return 2;                                /* ADTS */
   if (n >= 3 && !memcmp(d, "FLV", 3)) return 2;
@@ -270,18 +302,18 @@ static void why_init(void) { pthread_key_create(&whyKey, free); }
 static char *why_buf(void) { pthread_once(&whyOnce, why_init); char *b = pthread_getspecific(whyKey); if (!b) { b = calloc(1, WHY_N); if (!b) { static char fb[WHY_N]; return fb; } pthread_setspecific(whyKey, b); } return b; }
 #define whyNo (why_buf())
 static void why_http(const char *what, const Probe *r) { if (r->status > 0) snprintf(whyNo, WHY_N, "%s HTTP %d", what, r->status); else snprintf(whyNo, WHY_N, "%s: no answer", what); }
-static int seg_ok(const char *pl, const char *plUrl, const char *hdrs) {
+static int seg_ok(const char *pl, const char *plUrl, const char *hdrs, int strict) {
   if (strstr(pl, "METHOD=SAMPLE-AES") || strstr(pl, "com.widevine") || strstr(pl, "com.microsoft.playready") || strstr(pl, "com.apple.streamingkeydelivery")) { snprintf(whyNo, WHY_N, "DRM"); return 0; }
   const char *l = NULL; for (const char *x = pl; (x = strstr(x, "#EXTINF")); x += 7) l = x; if (!l) { snprintf(whyNo, WHY_N, "no segment in the playlist"); return 0; } /* (a live playlist with no segment in it: nothing plays) */
-  const char *p = strchr(l, '\n'); while (p && (p[1] == '#' || p[1] == '\r' || p[1] == '\n')) p = strchr(p + 1, '\n'); if (!p) return 1; /* (past what was read: the playlist alone) */
-  char v[1024], abs[SB_URL_MAX]; size_t k = strcspn(p + 1, "\r\n"); if (!k || k >= sizeof v) return 1; memcpy(v, p + 1, k); v[k] = 0;
+  const char *p = strchr(l, '\n'); while (p && (p[1] == '#' || p[1] == '\r' || p[1] == '\n')) p = strchr(p + 1, '\n'); if (!p) return !strict; /* incomplete playlists are not verified */
+  char v[1024], abs[SB_URL_MAX]; size_t k = strcspn(p + 1, "\r\n"); if (!k || k >= sizeof v) return !strict; memcpy(v, p + 1, k); v[k] = 0;
   if (strcasestr(v, "offline") || strcasestr(v, "not_available") || strcasestr(v, "notavailable") || strcasestr(v, "geoblock") || strcasestr(v, "unavailable")) { snprintf(whyNo, WHY_N, "a not-on-now loop"); return 0; } /* a "not on now" loop */
   resolve(plUrl, v, abs, sizeof abs);
-  Probe *r = malloc(sizeof *r); if (!r) return 1; int got = fetch(abs, hdrs, r, 2048), ok = got && media_kind(r->b, r->n) > 0; if (!got) why_http("segment", r); else if (!ok) snprintf(whyNo, WHY_N, "segment is not media"); free(r); return ok; /* (a page or an error text in its place: no) */
+  Probe *r = malloc(sizeof *r); if (!r) return !strict; int got = fetch(abs, hdrs, r, 2048), ok = got && media_kind(r->b, r->n) >= (strict ? 2 : 1); if (!got) why_http("segment", r); else if (!ok) snprintf(whyNo, WHY_N, "segment is not media"); free(r); return ok; /* (a page or an error text in its place: no) */
 }
 /* a stream sends a picture: a media playlist whose newest segment is media; a master one: one of its first three
    variants that is (one dead rendition no longer condemns the others); any other body that is not text */
-static int works(const Stream *s) {
+static int works_mode(const Stream *s, int strict) {
   if (!strncmp(s->url, "ytid:", 5)) return 1; /* (YouTube: played by the TV's own way) */
   if (strncmp(s->url, "http", 4)) return 0;
   const char *hd = s->hdrs[0] ? s->hdrs : NULL;
@@ -289,21 +321,35 @@ static int works(const Stream *s) {
   if (!fetch(s->url, hd, r, 32768)) { why_http("playlist", r); free(r); return 0; }
   const char *b = (const char *)r->b; while (*b == ' ' || *b == '\r' || *b == '\n' || (unsigned char)*b == 0xef || (unsigned char)*b == 0xbb || (unsigned char)*b == 0xbf) b++;
   if (!strncmp(b, "#EXTM3U", 7)) {
-    if (strstr(b, "#EXTINF") || strstr(b, "#EXT-X-TARGETDURATION")) ok = seg_ok(b, r->eff, hd);
+    if (strstr(b, "#EXTINF") || strstr(b, "#EXT-X-TARGETDURATION")) ok = seg_ok(b, r->eff, hd, strict);
     else if (!strstr(b, "SAMPLE-AES") && !strstr(b, "com.widevine")) {
       Probe *r2 = malloc(sizeof *r2); const char *inf = b;
       for (int tries = 0; r2 && !ok && tries < 3 && (inf = strstr(inf, "#EXT-X-STREAM-INF")); tries++, inf += 17) {
         const char *l = strchr(inf, '\n'); while (l && (l[1] == '#' || l[1] == '\r' || l[1] == '\n')) l = strchr(l + 1, '\n'); if (!l) break;
         char v[1024], abs[SB_URL_MAX]; size_t k = strcspn(l + 1, "\r\n"); if (!k || k >= sizeof v) continue; memcpy(v, l + 1, k); v[k] = 0; resolve(r->eff, v, abs, sizeof abs);
         if (!fetch(abs, hd, r2, 32768)) { why_http("variant", r2); continue; } const char *b2 = (const char *)r2->b;
-        ok = (strstr(b2, "#EXTINF") || strstr(b2, "#EXT-X-TARGETDURATION")) && seg_ok(b2, r2->eff, hd); }
+        ok = (strstr(b2, "#EXTINF") || strstr(b2, "#EXT-X-TARGETDURATION")) && seg_ok(b2, r2->eff, hd, strict); }
       free(r2); } else snprintf(whyNo, WHY_N, "DRM"); }
-  else { ok = media_kind(r->b, r->n) > 0; if (!ok) snprintf(whyNo, WHY_N, "not a stream (a page or an error)"); } /* (a page, an error in JSON or plain words: no) */
+  else { ok = media_kind(r->b, r->n) >= (strict ? 2 : 1); if (!ok) snprintf(whyNo, WHY_N, "not a stream (a page or an error)"); } /* (a page, an error in JSON or plain words: no) */
   free(r); return ok;
+}
+static int works(const Stream *s) { return works_mode(s, 0); }
+static int offline_label(const char *s) {
+  /* Match explicit provider status even with punctuation/case variations. */
+  char b[2048]; size_t n = 0;
+  for (; *s && n + 1 < sizeof b; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (c >= 'A' && c <= 'Z') c += 32;
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) b[n++] = c;
+  }
+  b[n] = 0;
+  return strstr(b, "offline") || strstr(b, "offair") || strstr(b, "foradoar") ||
+         strstr(b, "semsinal") || strstr(b, "notavailable") || strstr(b, "unavailable");
 }
 int live_check_source(const Stream *s) {
   if (!s || s->p2p || s->ext[0] || (strncmp(s->url, "https://", 8) && strncmp(s->url, "http://", 7))) return 0;
-  return works(s);
+  if (offline_label(s->name) || offline_label(s->title) || offline_label(s->filename) || offline_label(s->url)) return 0;
+  return works_mode(s, 1);
 }
 /* streams of a channel that failed in the player (no picture, an error): every search for that channel (the player's,
    the preview's, the background check's) passes over them for 10 minutes; one that later shows a picture is taken off */
@@ -428,8 +474,8 @@ void live_tick(void) { recheck_tick();
   if (L.art && !player_waiting()) { fprintf(stderr, "[live] tuning given up (the art was closed)\n"); L.asked = 0; L.art = 0; live_cancel(); card.on = 0; return; } /* Back on the art */
   pthread_mutex_lock(&L.mu); int f = L.found, ns = L.ns, next = L.next, busy = L.busy; Stream s; if (f) s = L.s[f - 1]; pthread_mutex_unlock(&L.mu);
   if (f) found_set(L.it.id, &s);
-  if (f && L.peek) { L.asked = 0; reach_set(L.it.id, 1); if (!strcmp(PK.id, L.it.id)) { PK.s = s; PK.st = 1; } fprintf(stderr, "[live] preview: stream %d\n", f); return; }
-  if (f) { L.asked = 0; L.art = 0; L.fo = 0; reach_set(L.it.id, 1); card.tuning = 0; card.at = now_s();
+  if (f && L.peek) { L.asked = 0; if (!strcmp(PK.id, L.it.id)) { PK.s = s; PK.st = 1; } fprintf(stderr, "[live] preview: stream %d\n", f); return; }
+  if (f) { L.asked = 0; L.art = 0; L.fo = 0; card.tuning = 0; card.at = now_s();
     played(&L.it); for (int i = 0; i < nline; i++) if (!strcmp(lineup[i].id, L.it.id)) curLine = i;
     card.tuning = 1;
     if (L.zap && player_open()) { switch_to(&s, &L.it); return; }
@@ -492,38 +538,118 @@ const char *live_catalog_of(const char *id) { /* the catalog a channel is in (it
   return t; }
 void live_reach_set(const char *id, int st) { if (id && *id) reach_set(id, st); }
 int live_reach(const char *id) { if (!id || !*id) return 0;
-  for (int i = 0; i < 128; i++) if (!strcmp(RC[i].id, id)) return now_s() - RC[i].at < (RC[i].st > 0 ? 180 : 600) ? RC[i].st : 0; /* (live: tried again after 3 min) */
+  unsigned i = reach_slot(id);
+  if (RC[i].gen == reachGeneration && !strcmp(RC[i].id, id))
+    return now_s() - RC[i].at < (RC[i].st > 0 ? 600 : 300) ? RC[i].st : 0;
   return 0; }
 
 /* ---- the channels on screen, tried one after another in the background (their streams asked for, the first that
    sends a picture marks the channel live, none: off air), so the marks are true before one is picked ---- */
 static struct { char id[SB_ID], type[16]; } PV[32]; static int npv;
-static struct { unsigned tok; char id[SB_ID]; double t0; int on, done; pthread_mutex_t mu; Stream s[MAXS]; int ns, next, busy, found; } PR = { .mu = PTHREAD_MUTEX_INITIALIZER };
+#define PR_WORKERS 4
+#define PR_MAXS 64
+typedef struct {
+  unsigned tok, gen; char id[SB_ID]; double t0; int on, done;
+  pthread_mutex_t mu; Stream s[PR_MAXS]; int ns, next, busy, found;
+} ChannelProbe;
+static ChannelProbe PR[PR_WORKERS] = {
+  { .mu = PTHREAD_MUTEX_INITIALIZER }, { .mu = PTHREAD_MUTEX_INITIALIZER },
+  { .mu = PTHREAD_MUTEX_INITIALIZER }, { .mu = PTHREAD_MUTEX_INITIALIZER }
+};
+static LiveCh *scan; static int scanN, scanNext, scanWanted;
+static unsigned scanRevision = (unsigned)-1;
 void live_probe_visible(const char *const *ids, const char *const *types, int n) {
-  if (n > 32) n = 32; npv = n; for (int i = 0; i < n; i++) { snprintf(PV[i].id, sizeof PV[i].id, "%s", ids[i]); snprintf(PV[i].type, sizeof PV[i].type, "%s", types[i] && *types[i] ? types[i] : "tv"); } }
-static void pr_kick(void);
-static void *pr_run(void *arg) {
-  unsigned tok = (unsigned)(uintptr_t)arg; plat_thread_background(5);
-  for (;;) { pthread_mutex_lock(&PR.mu); if (PR.tok != tok || PR.found || PR.next >= PR.ns) { int stale = PR.tok != tok; PR.busy = 0; pthread_mutex_unlock(&PR.mu); if (stale) pr_kick(); return NULL; } /* (the next channel's check: started now) */
-    int i = PR.next++; Stream st = PR.s[i]; int failedHere = ch_skipped(PR.id, st.url); pthread_mutex_unlock(&PR.mu);
-    int ok = !failedHere && works(&st); pthread_mutex_lock(&PR.mu); if (PR.tok == tok && ok && !PR.found) PR.found = i + 1; pthread_mutex_unlock(&PR.mu); }
+  if (n > 32) n = 32; npv = n;
+  for (int i = 0; i < n; i++) { snprintf(PV[i].id, sizeof PV[i].id, "%s", ids[i]); snprintf(PV[i].type, sizeof PV[i].type, "%s", types[i] && *types[i] ? types[i] : "tv"); }
 }
-static void pr_kick(void) { pthread_mutex_lock(&PR.mu); int go = !PR.busy && !PR.found && PR.next < PR.ns; if (go) PR.busy = 1; unsigned tok = PR.tok; pthread_mutex_unlock(&PR.mu);
-  if (go) { pthread_t th; if (pthread_create(&th, NULL, pr_run, (void *)(uintptr_t)tok)) { pthread_mutex_lock(&PR.mu); PR.busy = 0; pthread_mutex_unlock(&PR.mu); } else pthread_detach(th); } }
-static void pr_part(StreamGroup *g, int gi, void *ud) { (void)gi; if ((unsigned)(uintptr_t)ud != PR.tok) { free(g->items); return; }
-  pthread_mutex_lock(&PR.mu); for (int i = 0; i < g->n && PR.ns < MAXS; i++) { const Stream *x = &g->items[i]; if (!x->url[0] || x->ext[0] || x->p2p) continue; add_stream(PR.s, &PR.ns, MAXS, PR.next, x); } pthread_mutex_unlock(&PR.mu);
-  free(g->items); pr_kick(); }
-static void pr_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud == PR.tok) PR.done = 1; }
+void live_scan_catalog(void) { scanWanted = 1; }
+static void scan_refresh(void) {
+  if (scanRevision == catalogRevision) return;
+  scanRevision = catalogRevision;
+  int tot = 0; for (int i = 0; i < ncat; i++) tot += cats[i].n;
+  free(scan); scan = tot ? malloc((size_t)tot * sizeof *scan) : NULL;
+  scanN = scan ? live_unique_channels(scan, tot) : 0;
+  scanNext = 0;
+}
+int live_scan_progress(int *total) {
+  scan_refresh(); if (total) *total = scanN;
+  int checked = 0; for (int i = 0; i < scanN; i++) if (live_reach(scan[i].id)) checked++;
+  return checked;
+}
+static void *pr_run(void *arg) {
+  ChannelProbe *p = arg; plat_thread_background(5);
+  pthread_mutex_lock(&p->mu); unsigned tok = p->tok; pthread_mutex_unlock(&p->mu);
+  for (;;) {
+    pthread_mutex_lock(&p->mu);
+    if (!p->on || p->tok != tok || p->found || p->next >= p->ns) { p->busy = 0; pthread_mutex_unlock(&p->mu); return NULL; }
+    int i = p->next++; Stream st = p->s[i]; pthread_mutex_unlock(&p->mu);
+    int ok = live_check_source(&st);
+    pthread_mutex_lock(&p->mu); if (p->tok == tok && ok && !p->found) p->found = i + 1; pthread_mutex_unlock(&p->mu);
+  }
+}
+static void pr_kick(ChannelProbe *p) {
+  pthread_mutex_lock(&p->mu); int go = p->on && !p->busy && !p->found && p->next < p->ns; if (go) p->busy = 1; pthread_mutex_unlock(&p->mu);
+  if (go) { pthread_t th; if (pthread_create(&th, NULL, pr_run, p)) { pthread_mutex_lock(&p->mu); p->busy = 0; pthread_mutex_unlock(&p->mu); } else pthread_detach(th); }
+}
+static ChannelProbe *pr_lookup(void *ud) {
+  uintptr_t u = (uintptr_t)ud; ChannelProbe *p = &PR[u & 3];
+  return p->on && p->tok == (unsigned)(u >> 2) ? p : NULL;
+}
+static void pr_part(StreamGroup *g, int gi, void *ud) {
+  (void)gi; ChannelProbe *p = pr_lookup(ud);
+  if (p) {
+    pthread_mutex_lock(&p->mu);
+    for (int i = 0; i < g->n && p->ns < PR_MAXS; i++) {
+      const Stream *x = &g->items[i]; if (!x->url[0] || x->ext[0] || x->p2p) continue;
+      add_stream(p->s, &p->ns, PR_MAXS, p->next, x);
+    }
+    pthread_mutex_unlock(&p->mu); pr_kick(p);
+  }
+  free(g->items);
+}
+static void pr_done(int total, void *ud) { (void)total; ChannelProbe *p = pr_lookup(ud); if (p) p->done = 1; }
+static int pr_available(const char *id) {
+  if (live_reach(id) || (L.asked && !strcmp(L.it.id, id))) return 0;
+  for (int i = 0; i < PR_WORKERS; i++) if (PR[i].on && !strcmp(PR[i].id, id)) return 0;
+  return 1;
+}
+static void pr_start(int i, const char *id, const char *type) {
+  ChannelProbe *p = &PR[i];
+  pthread_mutex_lock(&p->mu);
+  p->tok = (p->tok + 1) & 0x3fffffffu; p->ns = p->next = p->found = 0; p->done = 0;
+  p->gen = reachGeneration; p->on = 1; p->t0 = now_s(); snprintf(p->id, sizeof p->id, "%s", id);
+  uintptr_t u = ((uintptr_t)p->tok << 2) | (unsigned)i;
+  pthread_mutex_unlock(&p->mu);
+  sb_streams(type, id, pr_part, pr_done, (void *)u);
+}
 static void probe_tick(void) {
-  if (PR.on) { pthread_mutex_lock(&PR.mu); int f = PR.found, out = (PR.done && PR.next >= PR.ns && !PR.busy) || now_s() - PR.t0 > GIVEUP; pthread_mutex_unlock(&PR.mu);
-    if (f) { Stream fs; pthread_mutex_lock(&PR.mu); fs = PR.s[f - 1]; pthread_mutex_unlock(&PR.mu); found_set(PR.id, &fs); }
-    if (f || out) { reach_set(PR.id, f ? 1 : -1); fprintf(stderr, "[live] checked a channel: %s\n", f ? "live" : "off air"); pthread_mutex_lock(&PR.mu); PR.tok++; pthread_mutex_unlock(&PR.mu); PR.on = 0; } return; }
-  if (player_open() && !player_live()) return; /* (a channel starting: it goes first) */
-  for (int i = 0; i < npv; i++) { if (live_reach(PV[i].id)) continue; if (!strcmp(PK.id, PV[i].id) || (L.asked && !strcmp(L.it.id, PV[i].id))) continue; /* (being tried already) */
-    pthread_mutex_lock(&PR.mu); PR.tok++; PR.ns = PR.next = PR.found = 0; PR.done = 0; unsigned tok = PR.tok; pthread_mutex_unlock(&PR.mu);
-    snprintf(PR.id, sizeof PR.id, "%s", PV[i].id); PR.t0 = now_s(); PR.on = 1;
-    sb_streams(PV[i].type, PV[i].id, pr_part, pr_done, (void *)(uintptr_t)tok); break; }
-  npv = 0; /* (asked again each frame by whoever shows them) */
+  int want = scanWanted; scanWanted = 0;
+  if (want) scan_refresh();
+  for (int i = 0; i < PR_WORKERS; i++) {
+    ChannelProbe *p = &PR[i]; pthread_mutex_lock(&p->mu);
+    int busy = p->busy;
+    if (p->on) {
+      int f = p->found;
+      int out = (p->done && p->next >= p->ns && !busy) || now_s() - p->t0 > 45;
+      if (p->gen != reachGeneration || f || out) {
+        if (p->gen == reachGeneration) {
+          if (f) { found_set(p->id, &p->s[f - 1]); reach_set(p->id, 1); }
+          else reach_set(p->id, -1);
+        }
+        p->tok = (p->tok + 1) & 0x3fffffffu; p->on = 0;
+      }
+    }
+    int on = p->on; pthread_mutex_unlock(&p->mu);
+    if (on) { pr_kick(p); continue; }
+    if (busy || (player_open() && !player_live())) continue;
+    int started = 0;
+    for (int j = 0; j < npv; j++) if (pr_available(PV[j].id)) { pr_start(i, PV[j].id, PV[j].type); started = 1; break; }
+    if (!started && want) for (int j = 0; j < scanN; j++) {
+      int k = scanNext; scanNext = (scanNext + 1) % scanN;
+      if (pr_available(scan[k].id)) { pr_start(i, scan[k].id, scan[k].type); break; }
+    }
+  }
+  npv = 0;
 }
 
 /* the stream playing failed in the player (an error, or no picture): the channel's next stream that sends a picture
@@ -553,4 +679,5 @@ int live_failover(const char *id, const char *url) {
 }
 /* the channel's stream shows a picture in the player: kept as its found stream (a preview or OK opens it at once for 3
    minutes), and no longer passed over */
-void live_found_keep(const char *id, const Stream *st) { if (!id || !*id || !st || !st->url[0]) return; tune_res(id, "a picture"); found_set(id, st); ch_skip_clear(id, st->url); }
+void live_found_keep(const char *id, const Stream *st) { if (!id || !*id || !st || !st->url[0]) return; tune_res(id, "a picture"); reach_set(id, 1); found_set(id, st); ch_skip_clear(id, st->url); }
+
