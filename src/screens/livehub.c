@@ -40,7 +40,7 @@
 typedef struct { char name[96]; const LiveCh **p; LiveCh *own; int n; } Tab; /* p: the tab's channels (pointing at the catalogs', or at own: the pinned and recent ones) */
 static struct {
   int open, inPlayer, zone; /* zone 0 the grid, 1 the tabs */ Tab tab[MAXTAB]; int ntab, cur, idx; double focusAt, openAt; int tunedFor; char playing[SB_ID];
-  int liveN; Tween a, gridY, tabX, ring; Timer1 swap; double introAt; /* introAt: the switch-on, opened from Home */ int okDown, holdFired; double okAt; /* over the picture: OK held on a channel (the player's keys come here) */ int ptrHold; float tabPx[MAXTAB], tabW[MAXTAB]; int partial; Tween selX, selW; int selSet; int leaving; double leaveAt; /* leaving: a channel picked from Home, the hub stays until the player's art covers it */ /* sel: the chosen tab's pill, gliding */
+  int liveN; unsigned liveRevision; Tween a, gridY, tabX, ring; Timer1 swap; double introAt; /* introAt: the switch-on, opened from Home */ int okDown, holdFired; double okAt; /* over the picture: OK held on a channel (the player's keys come here) */ int ptrHold; float tabPx[MAXTAB], tabW[MAXTAB]; int partial; Tween selX, selW; int selSet; int leaving; double leaveAt; /* leaving: a channel picked from Home, the hub stays until the player's art covers it */ /* sel: the chosen tab's pill, gliding */
 } H;
 /* each tile's colours, from its logo (once it is in) */
 typedef struct { char url[512]; uint32_t c1, c2; int ok; double at; } Tint; /* at: when its colours were found (they fade in from then) */
@@ -79,14 +79,22 @@ static void build(void) {
   char keepTab[96] = "", keepId[SB_ID] = ""; if (H.ntab && H.cur < H.ntab) { snprintf(keepTab, sizeof keepTab, "%s", H.tab[H.cur].name); if (H.idx < H.tab[H.cur].n) snprintf(keepId, sizeof keepId, "%s", H.tab[H.cur].p[H.idx]->id); }
   for (int i = 0; i < H.ntab; i++) tab_free(&H.tab[i]); H.ntab = 0;
   int tot = 0; for (int c = 0; c < live_catalogs(); c++) { int n = live_catalog(c, NULL, NULL); if (n > 0) tot += n; }
-  Tab *all = tab_new(T("All channels"), tot); /* every catalog's channels, catalog after catalog (pointers: nothing copied) */
-  if (all) for (int c = 0; c < live_catalogs(); c++) { const LiveCh *ch; int n = live_catalog(c, NULL, &ch); for (int i = 0; i < n; i++) all->p[all->n++] = &ch[i]; }
+  Tab *all = tab_new(T("All channels"), tot);
+  if (all) {
+    all->own = malloc(sizeof(LiveCh) * (size_t)tot);
+    if (!all->own) { tab_free(all); H.ntab--; all = NULL; }
+    else { all->n = live_unique_channels(all->own, tot); for (int i = 0; i < all->n; i++) all->p[i] = &all->own[i]; }
+  }
   int allAt = all ? H.ntab - 1 : -1;
   ItemList p; if (live_pins(&p)) tab_items(T("Favorites"), &p); itemlist_clear(&p);
   ItemList r; if (live_recent(&r)) tab_items(T("Recent"), &r); itemlist_clear(&r);
-  for (int c = 0; c < live_catalogs(); c++) { const char *tt; const LiveCh *ch; char b[96]; int n = live_catalog(c, &tt, &ch); if (n <= 0) continue; Tab *t = tab_new(short_name(tt, b, sizeof b), n); if (t) for (int i = 0; i < n; i++) t->p[t->n++] = &ch[i]; }
+  for (int c = 0; c < live_catalogs(); c++) { const char *tt; const LiveCh *ch; char b[96]; int n = live_catalog(c, &tt, &ch); if (n <= 0) continue; Tab *t = tab_new(short_name(tt, b, sizeof b), n); if (t) {
+    t->own = malloc(sizeof(LiveCh) * (size_t)n);
+    if (!t->own) { tab_free(t); H.ntab--; continue; }
+    memcpy(t->own, ch, sizeof(LiveCh) * (size_t)n); for (int i = 0; i < n; i++) t->p[t->n++] = &t->own[i];
+  } }
   if (allAt >= 0 && H.tab[allAt].n > 1) { Tab *az = tab_new("A–Z", H.tab[allAt].n); if (az) { memcpy(az->p, H.tab[allAt].p, sizeof(LiveCh *) * (size_t)H.tab[allAt].n); az->n = H.tab[allAt].n; qsort(az->p, (size_t)az->n, sizeof(LiveCh *), cmp_name); } }
-  H.liveN = tot;
+  H.liveN = tot; H.liveRevision = live_catalog_revision();
   H.cur = 0; H.idx = 0; for (int i = 0; i < H.ntab; i++) if (keepTab[0] && !strcmp(H.tab[i].name, keepTab)) H.cur = i;
   if (keepId[0] && H.cur < H.ntab) for (int i = 0; i < H.tab[H.cur].n; i++) if (!strcmp(H.tab[H.cur].p[i]->id, keepId)) { H.idx = i; break; }
   if (!keepId[0] && H.playing[0] && H.cur < H.ntab) for (int i = 0; i < H.tab[H.cur].n; i++) if (!strcmp(H.tab[H.cur].p[i]->id, H.playing)) { H.idx = i; break; } /* opened over a channel: on it */
@@ -178,7 +186,7 @@ void hub_tick(float dt) {
   if (H.leaving && lpk_can_return(H.tab[H.cur].n > H.idx ? H.tab[H.cur].p[H.idx]->id : "")) H.leaving = 0; /* grown from its preview: the hub stays under it, its box to come back to */
   if (H.leaving && player_open() && (player_art_full() || app_now() - H.leaveAt > 3)) { H.leaving = 0; } /* covered by the player: it stays under it, so Back from the channel comes back here */
   else if (H.leaving && !player_open() && app_now() - H.leaveAt > 0.4) { H.leaving = 0; H.a.v = 0; tween_set(&H.a, 0); hub_close(); return; } /* (the channel did not open: gone, as before) */
-  { int tot = 0; for (int c = 0; c < live_catalogs(); c++) { int n = live_catalog(c, NULL, NULL); if (n > 0) tot += n; } if (tot != H.liveN) build(); } /* the catalogs came in */
+  { int tot = 0; for (int c = 0; c < live_catalogs(); c++) { int n = live_catalog(c, NULL, NULL); if (n > 0) tot += n; } if (tot != H.liveN || H.liveRevision != live_catalog_revision()) build(); } /* the catalogs came in */
   int row = H.idx / COLS; if (!H.ptrHold) tween_to(&H.gridY, -row * PITCH, 0.28f, EASE_ROW); /* the focused row right under the pills (the one above gone, never half under them) */
   { const LiveCh *f = focused(); if (H.inPlayer && f && H.zone == 0 && strcmp(f->id, H.playing) && !live_reach(f->id) && app_now() - H.focusAt > 0.6 && !live_card()->tuning) { Item it; live_item(f, &it); live_peek(&it); } }
   /* (over a channel: OK switches to another; from Home: the preview box plays the focused one, see hub_draw_body) */

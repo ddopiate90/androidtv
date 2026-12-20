@@ -33,6 +33,7 @@ jdk_major() {
 }
 JDK=""
 for c in \
+  "${JAVA_HOME:-}" \
   "$(brew --prefix openjdk 2>/dev/null || true)/libexec/openjdk.jdk/Contents/Home" \
   "$(brew --prefix openjdk@17 2>/dev/null || true)/libexec/openjdk.jdk/Contents/Home" \
   "$(/usr/libexec/java_home -v 23 2>/dev/null || true)" \

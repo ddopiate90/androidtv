@@ -21,6 +21,13 @@ extern int (*live_remote_on)(void); /* a phone casting (set by the phone; NULL o
 
 int  live_type(const char *type);            /* "tv" or "channel" */
 void live_refresh(int force);                /* the live catalogs asked again (at most every 10 minutes unless forced) */
+/* The unified TV tab and addon-specific IDs for the same named channel. */
+typedef struct { char id[SB_ID], type[16]; } LiveAlias;
+unsigned live_catalog_revision(void);
+int live_unique_channels(LiveCh *out, int cap);
+int live_aliases(const char *base, const char *query, const char *type, const char *id, LiveAlias *out, int cap);
+int live_check_source(const Stream *source); /* worker thread only; direct HTTP media probe */
+int live_same_source(const Stream *a, const Stream *b);
 int  live_catalogs(void);                    /* how many live catalogs the installed addons have */
 int  live_catalog(int i, const char **title, const LiveCh **ch); /* one of them as it stands: its channel count (-1: no such catalog) */
 

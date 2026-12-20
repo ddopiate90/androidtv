@@ -20,6 +20,8 @@
 #include <string.h>
 #include "core/hit.h"
 #include "core/stremio.h"
+#include "core/live.h"
+#include <pthread.h>
 #include "core/json.h"
 
 #define MAXG 24
@@ -47,6 +49,7 @@ static struct {
   /* the tabs: the focus highlight and the current tab's underline glide from tab to tab (in the row's own x) */
   FPill chipPill; QT ulX, ulW; int ulOn;
   Tween phA, msgA, spA; /* the waiting rows, the "none" words and the spinner fade in and out (never pop) */
+  int liveChecks, liveDone;
   int pend, asked; Tween leftA; char left[96], leftOld[96]; double leftAt; /* the addons still to answer: said beside the spinner once a wait is noticed ("2 add-ons left"), a new count fading in over the last */
   /* the best pick: where the focus came to rest (its hint after 3 s), OK held on it, its details panel */
   double restAt; int restKey; int holding, swelled; double holdAt; int info; Tween infoK; QT infoY; float infoH, infoW, infoFrom[4], infoTo[4]; const Stream *infoS; SGlass pglass;
@@ -71,7 +74,7 @@ static void rebuild(void) {
     for (int i = 0; i < lim && n < MAXITEMS - 1; i++) { const Stream *s = &S.groups[g].items[i]; S.items[n] = s; S.itemGroup[n] = g; S.kind[n] = S.groups[g].resume ? R_RESUME : R_PLAIN;
       nw[n] = was_seen(s) ? 0 : now; n++; } } /* rows new to the list fade in (never pop) */
   /* best stream on: the pick for this TV right after the resume row */
-  if (best_on() && S.filter < 0 && n) { const Stream *list[MAXITEMS]; int m = 0; for (int i = 0; i < n; i++) if (S.kind[i] == R_PLAIN) list[m++] = S.items[i];
+  if (!live_type(S.type) && best_on() && S.filter < 0 && n) { const Stream *list[MAXITEMS]; int m = 0; for (int i = 0; i < n; i++) if (S.kind[i] == R_PLAIN) list[m++] = S.items[i];
     BestRate r; const Stream *b = m ? best_pick(list, m, best_dur(sb_meta_cached(S.type, S.id), S.type), NULL, -1, &r) : NULL;
     if (b) { int at = S.kind[0] == R_RESUME ? 1 : 0; memmove(S.items + at + 1, S.items + at, (n - at) * sizeof *S.items); memmove(S.itemGroup + at + 1, S.itemGroup + at, (n - at) * sizeof *S.itemGroup);
       memmove(S.kind + at + 1, S.kind + at, (n - at) * sizeof *S.kind); memmove(nw + at + 1, nw + at, (n - at) * sizeof *nw);
@@ -89,9 +92,75 @@ static void add(const Stream *arr, int n, int gIdx, const char *gName, int resum
   count_redo();
   if (S.open) { render_chips(); rebuild(); }
 }
-static void on_part(StreamGroup *g, int gi, void *ud) { if ((unsigned)(uintptr_t)ud == S.tok) add(g->items, g->n, gi + 1, g->name, 0); free(g->items); } /* the part is ours: add() keeps copies */
-static void on_any(int pending, int count, void *ud) { if ((unsigned)(uintptr_t)ud != S.tok) return; S.pend = pending; S.asked = count; } /* (with it, an addon's answer is read whole, not its first 40: add() keeps PER_ADDON) */
-static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != S.tok) return; S.loading = 0; if (S.open) rebuild(); }
+/* Source checks run off the UI thread. The queue is owned by the current tray
+   generation; stale jobs can finish but cannot populate a new channel. */
+typedef struct CheckJob {
+  struct CheckJob *next; unsigned tok; int gi, ok; char name[96]; Stream source;
+} CheckJob;
+static struct {
+  pthread_mutex_t mu; CheckJob *head, *tail, *results; unsigned tok; int workers;
+} CQ = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static void check_free(CheckJob *j) { while (j) { CheckJob *next = j->next; free(j); j = next; } }
+static void check_reset(unsigned tok) {
+  pthread_mutex_lock(&CQ.mu);
+  check_free(CQ.head); check_free(CQ.results); CQ.head = CQ.tail = CQ.results = NULL; CQ.tok = tok;
+  pthread_mutex_unlock(&CQ.mu); S.liveChecks = 0; S.liveDone = 0;
+}
+static void *check_worker(void *unused) {
+  (void)unused;
+  for (;;) {
+    pthread_mutex_lock(&CQ.mu);
+    CheckJob *j = CQ.head;
+    if (!j) { CQ.workers--; pthread_mutex_unlock(&CQ.mu); return NULL; }
+    CQ.head = j->next; if (!CQ.head) CQ.tail = NULL;
+    pthread_mutex_unlock(&CQ.mu);
+    j->ok = live_check_source(&j->source);
+    pthread_mutex_lock(&CQ.mu);
+    if (j->tok == CQ.tok) { j->next = CQ.results; CQ.results = j; } else free(j);
+    pthread_mutex_unlock(&CQ.mu);
+  }
+}
+static int check_queue(const Stream *s, int gi, const char *name, unsigned tok) {
+  if (!s->url[0] || s->ext[0] || s->p2p || gi >= MAXG || S.liveChecks >= STORE_MAX) return 0;
+  CheckJob *j = calloc(1, sizeof *j); if (!j) return 0;
+  j->source = *s; j->tok = tok; j->gi = gi; snprintf(j->name, sizeof j->name, "%s", name);
+  pthread_mutex_lock(&CQ.mu);
+  if (CQ.tail) CQ.tail->next = j; else CQ.head = j; CQ.tail = j;
+  if (CQ.workers < 2) {
+    pthread_t th; CQ.workers++;
+    if (!pthread_create(&th, NULL, check_worker, NULL)) pthread_detach(th);
+    else { CQ.workers--; if (!CQ.workers) { check_free(CQ.head); CQ.head = CQ.tail = NULL; pthread_mutex_unlock(&CQ.mu); return 0; } }
+  }
+  pthread_mutex_unlock(&CQ.mu); return 1;
+}
+static int check_duplicate(const Stream *s) {
+  for (int g = 0; g < S.ng; g++) for (int i = 0; i < S.groups[g].n; i++)
+    if (live_same_source(s, &S.groups[g].items[i])) return 1;
+  return 0;
+}
+static void check_drain(void) {
+  pthread_mutex_lock(&CQ.mu); CheckJob *j = CQ.results; CQ.results = NULL; pthread_mutex_unlock(&CQ.mu);
+  while (j) {
+    CheckJob *next = j->next;
+    if (j->tok == S.tok) {
+      if (S.liveChecks > 0) S.liveChecks--;
+      if (j->ok && !check_duplicate(&j->source)) add(&j->source, 1, j->gi, j->name, 0);
+    }
+    free(j); j = next;
+  }
+  if (live_type(S.type) && S.liveDone && !S.liveChecks) S.loading = 0;
+}
+static void on_part(StreamGroup *g, int gi, void *ud) {
+  unsigned tok = (unsigned)(uintptr_t)ud;
+  if (tok == S.tok) {
+    if (live_type(S.type)) {
+      for (int i = 0; i < g->n && i < PER_ADDON; i++) S.liveChecks += check_queue(&g->items[i], gi + 1, g->name, tok);
+    } else add(g->items, g->n, gi + 1, g->name, 0);
+  }
+  free(g->items);
+}
+static void on_any(int pending, int count, void *ud) { if ((unsigned)(uintptr_t)ud != S.tok) return; S.pend = live_type(S.type) ? 0 : pending; S.asked = count; } /* (with it, an addon's answer is read whole, not its first 40: add() keeps PER_ADDON) */
+static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != S.tok) return; if (live_type(S.type)) { S.liveDone = 1; if (!S.liveChecks) S.loading = 0; } else S.loading = 0; if (S.open) rebuild(); }
 static int key(int k);
 static void tick(float dt);
 static void draw(void);
@@ -111,10 +180,10 @@ void streams_show(const char *type, const char *id, const char *vid, const char 
   tween_to(&S.op, 1, 0.2f, EASE_CSS_EASEOUT); tween_to(&S.x, 0, 0.26f, EASE_CSS_EASEOUT);
   snprintf(S.title, sizeof S.title, "%s", title ? title : ""); snprintf(S.ep, sizeof S.ep, "%s", epLabel ? epLabel : "");
   /* minimised and reopened: keep the results (and the focus) instead of asking every addon again */
-  if (!strcmp(k, S.key) && (S.loading || S.ng) && app_now() - S.t < 600) { render_chips(); rebuild(); return; }
+  if (!live_type(type) && !strcmp(k, S.key) && (S.loading || S.ng) && app_now() - S.t < 600) { render_chips(); rebuild(); return; }
   snprintf(S.key, sizeof S.key, "%s", k); S.t = app_now(); S.n = 0; S.idx = 0; S.nseen = 0; S.bestShown = 0; groups_clear(); snprintf(S.type, sizeof S.type, "%s", type); snprintf(S.id, sizeof S.id, "%s", id); snprintf(S.vid, sizeof S.vid, "%s", vid);
-  S.filter = -1; S.chipIdx = 0; S.nchips = 0; S.tok++; S.loading = 1; qt_set(&S.chipsX, 0); qt_set(&S.listY, 0);
-  Stream r; if (sb_resume_stream(id, vid, &r)) { Stream x = r; /* (it keeps its addon: played again, it is remembered as that addon's, not as "Last used") */ snprintf(x.name, sizeof x.name, "%s", T("Resume last stream")); S.resumeSum[0] = 0; { BestRate br; memset(&br, 0, sizeof br); best_rate(&r, NULL, -1, 100, &br); snprintf(S.resumeSum, sizeof S.resumeSum, "%s", br.sum); } /* its specs laid out as the best fit's are */
+  S.filter = -1; S.chipIdx = 0; S.nchips = 0; S.tok++; check_reset(S.tok); S.loading = 1; qt_set(&S.chipsX, 0); qt_set(&S.listY, 0);
+  Stream r; if (!live_type(type) && sb_resume_stream(id, vid, &r)) { Stream x = r; /* (it keeps its addon: played again, it is remembered as that addon's, not as "Last used") */ snprintf(x.name, sizeof x.name, "%s", T("Resume last stream")); S.resumeSum[0] = 0; { BestRate br; memset(&br, 0, sizeof br); best_rate(&r, NULL, -1, 100, &br); snprintf(S.resumeSum, sizeof S.resumeSum, "%s", br.sum); } /* its specs laid out as the best fit's are */
     add(&x, 1, 0, T("Last used"), 1); }
   else rebuild();
   S.pend = S.asked = 0; S.left[0] = S.leftOld[0] = 0; tween_set(&S.leftA, 0); /* (a new list: its own count) */
@@ -126,7 +195,7 @@ void streams_over_frame(float dt) { if (!overP) return; tick(dt); float a = S.cl
   const float k = 0.88f; gfx_scale_push(k, k, app_rtl() ? 0 : SB_W, SB_H / 2); draw(); gfx_scale_pop(); } /* (a little smaller, against its edge) */
 int streams_over_key(int k) { return key(k); }
 void streams_close(int instant) {
-  if (!S.open && !instant) return; S.open = 0; if (app_overlay == &sheet) app_overlay = sUnder; sUnder = NULL; S.info = 0; S.holding = 0; tween_set(&S.infoK, 0);
+  if (!S.open && !instant) return; if (live_type(S.type)) { S.tok++; check_reset(S.tok); S.loading = 0; } S.open = 0; if (app_overlay == &sheet) app_overlay = sUnder; sUnder = NULL; S.info = 0; S.holding = 0; tween_set(&S.infoK, 0);
   if (instant) { S.closing = 0; tween_set(&S.op, 0); return; }
   S.closing = 1; app_occluder_drop(); tween_set(&S.out, S.op.v); tween_to(&S.out, 0, 0.18f, EASE_IN_OUT); tween_to(&S.x, 32, 0.2f, EASE_CSS_EASEOUT);
 }
@@ -224,6 +293,7 @@ static void layout(void) {
     S.itemY[i] = y; S.itemH[i] = 18 + nl * NM_LH + 8 + dl * DS_LH + 20; y += S.itemH[i] + 8; }
 }
 static void tick(float dt) {
+  check_drain();
   tween_tick(&S.x, dt > 0.034f ? 0.034f : dt); tween_tick(&S.op, dt > 0.034f ? 0.034f : dt); tween_tick(&S.out, dt); if (S.closing && !S.out.on && S.out.v <= 0) S.closing = 0;
   nudge_tick(&S.nudge, dt); qt_tick(&S.chipsX, dt); qt_tick(&S.listY, dt); fpill_tick(&S.pill, dt); sglass_tick(&S.glass, dt);
   layout(); float y = S.idx > 0 && S.idx - 1 < S.n ? S.itemY[S.idx - 1] : 0; /* the card above the focus stays fully visible */

@@ -1,0 +1,108 @@
+name: Live TV Unificada - APK de teste
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'androidtv/**'
+      - 'tools/**'
+      - 'tests/test_live_unified.py'
+      - '.github/workflows/live-tv-unificada.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-tv-unificada
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Standard runner on PUBLIC repositories only; do not consume private paid quota.
+    if: github.event.repository.private == false
+    runs-on: macos-15-intel
+    timeout-minutes: 70
+    env:
+      ORIGIN_BUILD: ${{ runner.temp }}/origin-build
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+      SB_CRASH_URL: ''
+      SB_PREVIEW_LIB: '0'
+    steps:
+      - name: Checkout public fork
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+          lfs: true
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test grouping and source filtering
+        run: python3 tests/test_live_unified.py .
+      - name: Prepare Android toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK"
+          test -d "$SDK"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses
+          set -o pipefail
+          "$SDKMANAGER" --install 'platforms;android-36' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          mkdir -p "$ORIGIN_BUILD/android" "$ORIGIN_BUILD/src" "$ORIGIN_BUILD/mac"
+          ln -s "$SDK" "$ORIGIN_BUILD/android/sdk"
+          test -x "$SDK/ndk/27.2.12479018/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"
+          df -h .
+      - name: Fetch pinned upstream dependencies and verify hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$ORIGIN_BUILD/src"
+          fetch() { curl --fail --location --retry 3 --silent --show-error "$1" --output "$2"; }
+          fetch 'https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2' mbedtls-3.6.2.tar.bz2
+          fetch 'https://curl.se/download/curl-8.11.1.tar.xz' curl-8.11.1.tar.xz
+          fetch 'https://www.libsdl.org/release/SDL2-2.30.12.tar.gz' SDL2-2.30.12.tar.gz
+          fetch 'https://services.gradle.org/distributions/gradle-8.11.1-bin.zip' gradle-8.11.1-bin.zip
+          printf '%s  %s\n' \
+            '8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca' mbedtls-3.6.2.tar.bz2 \
+            'ac356ea55e8b9dd0b2d1fa27da40ef7e238267ccf9324704850d5d47375b48ea' SDL2-2.30.12.tar.gz \
+            'f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6' gradle-8.11.1-bin.zip | shasum -a 256 -c -
+          printf '%s  %s\n' '7c7c47a49505575b610c56b455f0919ea5082a993bf5483eeb258ead167aadb87078d626b343b417dcfc5439c53556425c8fb4fe3b01b53a87b47c01686a3e57' curl-8.11.1.tar.xz | shasum -a 512 -c -
+          tar -xzf SDL2-2.30.12.tar.gz -C "$ORIGIN_BUILD/mac"
+          unzip -q gradle-8.11.1-bin.zip -d "$ORIGIN_BUILD/android"
+      - name: Compile native libraries for both Android TV ABIs
+        run: |
+          bash tools/androidtv/build-deps.sh arm64-v8a
+          bash tools/build.sh atv-arm64
+          bash tools/androidtv/build-deps.sh armeabi-v7a
+          bash tools/build.sh atv-armv7
+      - name: Assemble signed debug APK
+        run: bash tools/androidtv/apk.sh debug
+      - name: Validate package ID and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find dist -maxdepth 1 -name '*-debug.apk' -type f | head -1)"
+          test -f "$APK"
+          BT="$ORIGIN_BUILD/android/sdk/build-tools/35.0.0"
+          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/aapt" dump badging "$APK" | grep -F "package: name='app.stremioorigin.tv.unifiedtv'"
+          mkdir -p deliver
+          cp "$APK" deliver/Live-TV-Unificada-v0.1-test.apk
+          (cd deliver && shasum -a 256 Live-TV-Unificada-v0.1-test.apk > SHA256SUMS.txt)
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-tv-unificada-apk
+          path: deliver/
+          retention-days: 7
+          if-no-files-found: error

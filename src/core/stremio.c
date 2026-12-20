@@ -2,6 +2,7 @@
 #include <pthread.h>
 #include "core/notify.h"
 #include "core/stremio.h"
+#include "core/live.h"
 #include "core/scrobble.h"
 #include "core/traktrows.h"
 #include "core/traktwatch.h"
@@ -1127,20 +1128,66 @@ unsigned sb_streams_ex(const char *type, const char *vid, StreamPartCb part, Str
 unsigned sb_streams_one(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, void *ud) { return streams_req(type, vid, which, part, done, NULL, ud); }
 static int probeNext; /* (the next request is the check's: its answers kept) */
 unsigned sb_streams_probe(const char *type, const char *vid, int which, StreamPartCb part, StreamDoneCb done, void *ud) { probeNext = 1; unsigned t = streams_req(type, vid, which, part, done, NULL, ud); probeNext = 0; return t; }
+#define LIVE_ROUTES 32
+static int live_routes(const cJSON *ad, const char *type, const char *vid, LiveAlias *out) {
+  if (!sb_addon_on(ad)) return 0;
+  char base[SB_ADDON_BASE], aq[SB_ADDON_Q];
+  addon_base(ad, base, sizeof base); addon_query(ad, aq, sizeof aq);
+  int n = live_aliases(base, aq, type, vid, out, LIVE_ROUTES);
+  int k = 0;
+  for (int i = 0; i < n; i++) if (addon_serves(ad, "stream", out[i].type, out[i].id)) out[k++] = out[i];
+  if (!k && addon_serves(ad, "stream", type, vid)) {
+    snprintf(out[0].type, sizeof out[0].type, "%s", type); snprintf(out[0].id, sizeof out[0].id, "%s", vid); k = 1;
+  }
+  return k;
+}
 int sb_stream_addons(const char *type, const char *vid, char (*names)[96], int max) {
-  if (video_streams(type, vid)) { if (max > 0) copy_str(names[0], 96, T("This title")); return max > 0; }
-  cJSON *a = sb_addons(); const cJSON *ad; int n = 0;
-  if (a) cJSON_ArrayForEach(ad, a) { if (n >= max) break; if (!addon_serves(ad, "stream", type, vid)) continue; copy_str(names[n++], 96, addon_name(ad)); }
+  int n = 0;
+  if (video_streams(type, vid)) {
+    if (max > 0) { copy_str(names[0], 96, T("This title")); n = 1; }
+    if (!live_type(type)) return n;
+  }
+  cJSON *a = sb_addons(); const cJSON *ad;
+  if (a) cJSON_ArrayForEach(ad, a) { if (n >= max) break; LiveAlias routes[LIVE_ROUTES]; if (live_type(type) ? !live_routes(ad, type, vid, routes) : !addon_serves(ad, "stream", type, vid)) continue; copy_str(names[n++], 96, addon_name(ad)); }
   return n;
 }
 /* only >= 0: that one of the addons serving the video (in the user's order), alone */
 static unsigned streams_req(const char *type, const char *vid, int only, StreamPartCb part, StreamDoneCb done, StreamAnsCb ans, void *ud) {
   cJSON *a = sb_addons(); StreamReq *r = calloc(1, sizeof *r); r->tok = ++streamTok; r->part = part; r->done = done; r->ans = ans; r->ud = ud; r->keep = probeNext; copy_str(r->vid, sizeof r->vid, vid);
   const cJSON *own = video_streams(type, vid);
-  if (own && only > 0) own = NULL, a = NULL; /* (its own list is the one group) */
-  if (own) { r->own = cJSON_Duplicate(own, 1); StreamPart *p = calloc(1, sizeof *p); p->req = r; copy_str(p->name, sizeof p->name, T("This title")); r->pending = r->count = 1;
+  if (own && only > 0 && !live_type(type)) own = NULL, a = NULL; /* (its own list is the one group) */
+  if (own && !live_type(type)) { r->own = cJSON_Duplicate(own, 1); StreamPart *p = calloc(1, sizeof *p); p->req = r; copy_str(p->name, sizeof p->name, T("This title")); r->pending = r->count = 1;
     net_file("", on_own_streams, p); return r->tok; } /* (a file that is not there: answered on the next frame, never inside this call) */
   int idx = 0; const cJSON *ad;
+  if (live_type(type)) {
+    if (own) {
+      idx++;
+      if (only < 0 || only == 0) {
+        StreamPart *p = calloc(1, sizeof *p);
+        if (p) { r->own = cJSON_Duplicate(own, 1); p->req = r; copy_str(p->name, sizeof p->name, T("This title")); r->pending++; net_file("", on_own_streams, p); }
+      }
+    }
+    /* Ask the channel's native ID in every enabled addon's own catalog.
+       Multiple channel variants from one addon keep one group index. */
+    if (a) cJSON_ArrayForEach(ad, a) {
+      LiveAlias routes[LIVE_ROUTES]; int n = live_routes(ad, type, vid, routes);
+      if (!n) continue;
+      int gi = idx++; if (only >= 0 && gi != only) continue;
+      char base[SB_ADDON_BASE], url[SB_ADDON_REQ], aq[SB_ADDON_Q];
+      addon_base(ad, base, sizeof base); addon_query(ad, aq, sizeof aq);
+      for (int i = 0; i < n; i++) {
+        StreamPart *p = calloc(1, sizeof *p); if (!p) continue;
+        p->req = r; p->idx = gi; p->at = SDL_GetTicks(); copy_str(p->name, sizeof p->name, addon_name(ad));
+        addon_url(url, sizeof url, base, "stream", routes[i].type, routes[i].id, NULL); addon_q_add(url, sizeof url, aq);
+        r->pending++; net_get_timeout(url, 10000, on_streams, p);
+      }
+    }
+    /* Alias-specific results must not use a cache indexed by only one video ID. */
+    r->keep = 0; r->count = r->pending;
+    if (!r->pending) { done(0, ud); free(r); return 0; }
+    if (ans) ans(r->pending, r->count, ud);
+    return r->tok;
+  }
   if (a) cJSON_ArrayForEach(ad, a) { if (!addon_serves(ad, "stream", type, vid)) continue; if (only >= 0 && idx != only) { idx++; continue; }
     StreamPart *p = calloc(1, sizeof *p); p->req = r; p->idx = idx++; p->at = SDL_GetTicks(); copy_str(p->name, sizeof p->name, addon_name(ad));
     char base[SB_ADDON_BASE], url[SB_ADDON_REQ], aq[SB_ADDON_Q]; addon_base(ad, base, sizeof base); addon_query(ad, aq, sizeof aq); addon_url(url, sizeof url, base, "stream", type, vid, NULL); addon_q_add(url, sizeof url, aq);

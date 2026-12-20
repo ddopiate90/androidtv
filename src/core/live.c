@@ -22,7 +22,7 @@ int live_type(const char *type) { return type && (!strcmp(type, "tv") || !strcmp
 /* ---- the channels: every live catalog's list ---- */
 #define MAXCAT 64
 /* a channel kept small (thousands of them: a full card's fields would be megabytes), made into a card when it is used */
-static struct { CatalogDef def; LiveCh *ch; int n, cap, skip; } cats[MAXCAT]; /* skip: where the next page starts */ static int ncat; static unsigned catGen; static double catAt = -1e9;
+static struct { CatalogDef def; LiveCh *ch; int n, cap, skip; } cats[MAXCAT]; /* skip: where the next page starts */ static int ncat; static unsigned catGen, catalogRevision; static double catAt = -1e9;
 static double now_s(void) { return SDL_GetTicks() / 1000.0; }
 #define MAXCH 1000 /* channels kept per catalog */
 static void ch_of(const Item *it, LiveCh *c) { snprintf(c->id, sizeof c->id, "%s", it->id); snprintf(c->type, sizeof c->type, "%s", it->type); snprintf(c->name, sizeof c->name, "%s", it->name);
@@ -31,7 +31,8 @@ void live_item(const LiveCh *c, Item *it) { memset(it, 0, sizeof *it); snprintf(
   snprintf(it->logo, sizeof it->logo, "%s", c->logo); snprintf(it->poster, sizeof it->poster, "%s", c->poster); snprintf(it->background, sizeof it->background, "%s", c->poster); }
 static void *ctok(int k) { return (void *)(uintptr_t)(((uintptr_t)(catGen & 0x3ffffff) << 6) | (uintptr_t)k); }
 static int cok(void *ud, int *k) { uintptr_t t = (uintptr_t)ud; *k = (int)(t & 63); return (unsigned)(t >> 6) == (catGen & 0x3ffffff) && *k < ncat; }
-static int cat_add(int i, const ItemList *l) { /* the answer's channels, each once; how many were new */
+static int cat_add(int i, const ItemList *l) {
+  catalogRevision++; /* the answer's channels, each once; how many were new */
   int add = 0; if (cats[i].n + l->n > cats[i].cap) { int nc = cats[i].n + l->n + 64; if (nc > MAXCH) nc = MAXCH; LiveCh *g = realloc(cats[i].ch, sizeof(LiveCh) * (size_t)nc); if (!g) return 0; cats[i].ch = g; cats[i].cap = nc; }
   /* each once: the ids already there in a hash (every one against every one was 250 000 comparisons for a page of 500) */
   int hn = 64; while (hn < (cats[i].n + l->n) * 2) hn <<= 1; int *H = malloc(sizeof(int) * (size_t)hn); if (!H) return 0; for (int k = 0; k < hn; k++) H[k] = -1;
@@ -50,7 +51,7 @@ static void on_page(ItemList *l, int more, void *ud) { /* the next page of a cat
 }
 static void on_cat(ItemList *l, int cached, void *ud) {
   int i; if (!cok(ud, &i) || !l) { if (l) itemlist_free(l); return; }
-  if (!l->n) { if (l->total == -2) cats[i].n = 0; itemlist_free(l); return; } /* (an empty answer leaves what was there; a list the addon no longer serves goes) */
+  if (!l->n) { if (l->total == -2) { cats[i].n = 0; catalogRevision++; } itemlist_free(l); return; } /* (an empty answer leaves what was there; a list the addon no longer serves goes) */
   int got = l->total > l->n ? l->total : l->n; cats[i].n = 0; cat_add(i, l); itemlist_free(l); cats[i].skip = got;
   (void)cached; if (cats[i].def.skip && got) sb_catalog_page(&cats[i].def, cats[i].skip, on_page, ctok(i)); /* its next pages (the cached copy too: a fresh one comes only when it differs) */
 }
@@ -58,7 +59,7 @@ void live_refresh(int force) {
   static CatalogDef all[128]; static unsigned lastSig; int n = sb_home_defs(all, 128), k = 0;
   unsigned sig = 2166136261u; for (int i = 0; i < n; i++) if (live_type(all[i].type)) for (const char *p = all[i].url; *p; p++) sig = (sig ^ (unsigned char)*p) * 16777619u; /* (the live catalogs the addons offer now) */
   if (!force && now_s() - catAt < 600 && sig == lastSig) return; /* (asked again every 10 minutes, or at once when the addons changed: one turned off or removed takes its channels with it) */
-  lastSig = sig; catAt = now_s(); catGen++;
+  lastSig = sig; catAt = now_s(); catGen++; catalogRevision++;
   for (int i = 0; i < n && k < MAXCAT; i++) if (live_type(all[i].type)) {
     if (k >= ncat || strcmp(cats[k].def.url, all[i].url)) cats[k].n = 0;
     cats[k].def = all[i]; if (ncat < k + 1) ncat = k + 1; /* (a cached answer comes back at once, inside the call) */ sb_catalog_url(all[i].url, all[i].type, 500, on_cat, ctok(k)); k++; }
@@ -91,8 +92,83 @@ int live_used(void) {
 }
 static int has_id(const ItemList *l, const char *id) { for (int i = 0; i < l->n; i++) if (!strcmp(l->items[i].id, id)) return 1; return 0; }
 /* a channel's name as one: lower case, spaces and dots out, a quality tag at its end (HD, FHD, UHD, 4K, SD) left off */
-static void name_key(const char *n, char *k, size_t cap) { size_t o = 0; for (; *n && o + 1 < cap; n++) { unsigned char c = (unsigned char)*n; if (c == ' ' || c == '.' || c == '-' || c == '_') continue; k[o++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); } k[o] = 0;
-  static const char *const tag[] = { "fhd", "uhd", "hd", "4k", "sd" }; for (int i = 0; i < 5; i++) { size_t l = strlen(tag[i]); if (o > l && !strcmp(k + o - l, tag[i])) { k[o - l] = 0; break; } } }
+/* Fold ASCII and common Latin accents; strip only trailing quality labels.
+   Numbers, regional qualifiers and words such as "News" remain in the key. */
+static void name_key(const char *n, char *k, size_t cap) {
+  size_t o = 0;
+  for (; *n && o + 1 < cap; n++) {
+    unsigned char c = (unsigned char)*n;
+    if (c == ' ' || c == '\t' || c == '.' || c == '-' || c == '_' || c == '(' || c == ')' || c == '[' || c == ']') continue;
+    if (c == 0xc3 && n[1]) {
+      unsigned char d = (unsigned char)n[1], folded = 0;
+      if ((d >= 0x80 && d <= 0x85) || (d >= 0xa0 && d <= 0xa5)) folded = 'a';
+      else if (d == 0x87 || d == 0xa7) folded = 'c';
+      else if ((d >= 0x88 && d <= 0x8b) || (d >= 0xa8 && d <= 0xab)) folded = 'e';
+      else if ((d >= 0x8c && d <= 0x8f) || (d >= 0xac && d <= 0xaf)) folded = 'i';
+      else if (d == 0x91 || d == 0xb1) folded = 'n';
+      else if ((d >= 0x92 && d <= 0x96) || (d >= 0xb2 && d <= 0xb6)) folded = 'o';
+      else if ((d >= 0x99 && d <= 0x9c) || (d >= 0xb9 && d <= 0xbc)) folded = 'u';
+      if (folded) { c = folded; n++; }
+    }
+    k[o++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  }
+  k[o] = 0;
+  static const char *const tag[] = { "fhd", "uhd", "hd", "4k", "sd" };
+  for (int i = 0; i < 5; i++) { size_t l = strlen(tag[i]); if (o > l && !strcmp(k + o - l, tag[i])) { k[o - l] = 0; break; } }
+}
+unsigned live_catalog_revision(void) { return catalogRevision; }
+
+/* Hash the conservative existing name key. Never remove channel numbers or country
+   qualifiers. Empty/quality-only channel names are kept separate by type + id. */
+static unsigned unified_hash(const char *s) {
+  unsigned h = 2166136261u; for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u; return h;
+}
+static void unified_key(const LiveCh *c, char *out, size_t cap) {
+  char key[96]; name_key(c->name, key, sizeof key);
+  if (key[0]) snprintf(out, cap, "n:%s", key);
+  else snprintf(out, cap, "i:%s:%s", c->type, c->id);
+}
+int live_unique_channels(LiveCh *out, int cap) {
+  if (!out || cap <= 0) return 0;
+  int n = 0; size_t sz = 16; while (sz < (size_t)cap * 2) sz <<= 1;
+  int *slots = calloc(sz, sizeof *slots); if (!slots) return 0;
+  for (int c = 0; c < ncat; c++) for (int i = 0; i < cats[c].n && n < cap; i++) {
+    const LiveCh *ch = &cats[c].ch[i]; char key[SB_ID + 24], other[SB_ID + 24]; unified_key(ch, key, sizeof key);
+    size_t h = unified_hash(key) & (sz - 1);
+    while (slots[h]) {
+      unified_key(&out[slots[h] - 1], other, sizeof other);
+      if (!strcmp(key, other)) break;
+      h = (h + 1) & (sz - 1);
+    }
+    if (slots[h]) continue;
+    out[n] = *ch; slots[h] = ++n;
+  }
+  free(slots); return n;
+}
+int live_aliases(const char *base, const char *query, const char *type, const char *id, LiveAlias *out, int cap) {
+  if (!base || !query || !type || !id || !out || cap <= 0) return 0;
+  char key[SB_ID + 24] = "", other[SB_ID + 24]; size_t baseLen = strlen(base); int n = 0;
+  for (int c = 0; c < ncat && !key[0]; c++) for (int i = 0; i < cats[c].n; i++) {
+    const LiveCh *ch = &cats[c].ch[i];
+    if (!strcmp(ch->id, id) && !strcmp(ch->type, type)) { unified_key(ch, key, sizeof key); break; }
+  }
+  if (!key[0]) return 0;
+  for (int c = 0; c < ncat; c++) {
+    const CatalogDef *d = &cats[c].def;
+    if (strlen(d->path) < baseLen + 9 || strncmp(d->path, base, baseLen) || strncmp(d->path + baseLen, "/catalog/", 9) || strcmp(d->q, query)) continue;
+    for (int i = 0; i < cats[c].n && n < cap; i++) {
+      const LiveCh *ch = &cats[c].ch[i]; unified_key(ch, other, sizeof other);
+      if (strcmp(key, other)) continue;
+      int dup = 0; for (int j = 0; j < n; j++) if (!strcmp(out[j].id, ch->id) && !strcmp(out[j].type, ch->type)) { dup = 1; break; }
+      if (!dup) { snprintf(out[n].id, sizeof out[n].id, "%s", ch->id); snprintf(out[n].type, sizeof out[n].type, "%s", ch->type); n++; }
+    }
+  }
+  return n;
+}
+int live_same_source(const Stream *a, const Stream *b) {
+  /* A URL with a different auth header is not necessarily the same source. */
+  return a && b && a->url[0] && !strcmp(a->url, b->url) && !strcmp(a->hdrs, b->hdrs) && !strcmp(a->rhdrs, b->rhdrs);
+}
 static int has_name(const ItemList *l, int from, const char *name) { char a[96], b[96]; name_key(name, a, sizeof a); for (int i = from; i < l->n; i++) { name_key(l->items[i].name, b, sizeof b); if (!strcmp(a, b)) return 1; } return 0; }
 int live_pins(ItemList *out) { memset(out, 0, sizeof *out); cJSON *p = list_of("livePins"); int n = p ? cJSON_GetArraySize(p) : 0; out->items = calloc((size_t)(n ? n : 1), sizeof(Item)); if (!out->items) return 0; const cJSON *o; if (p) cJSON_ArrayForEach(o, p) from_entry(o, &out->items[out->n++]); out->total = out->n; return out->n; }
 int live_recent(ItemList *out) { memset(out, 0, sizeof *out); cJSON *r = list_of("liveRecent"); int n = r ? cJSON_GetArraySize(r) : 0; out->items = calloc((size_t)(n ? n : 1), sizeof(Item)); if (!out->items) return 0; const cJSON *o; double cut = (double)time(NULL) - 30 * 86400.0;
@@ -225,6 +301,10 @@ static int works(const Stream *s) {
   else { ok = media_kind(r->b, r->n) > 0; if (!ok) snprintf(whyNo, WHY_N, "not a stream (a page or an error)"); } /* (a page, an error in JSON or plain words: no) */
   free(r); return ok;
 }
+int live_check_source(const Stream *s) {
+  if (!s || s->p2p || s->ext[0] || (strncmp(s->url, "https://", 8) && strncmp(s->url, "http://", 7))) return 0;
+  return works(s);
+}
 /* streams of a channel that failed in the player (no picture, an error): every search for that channel (the player's,
    the preview's, the background check's) passes over them for 10 minutes; one that later shows a picture is taken off */
 static struct { char id[SB_ID]; unsigned h[8]; int n; double at; } CSK[16]; static int cskNext;
@@ -255,6 +335,7 @@ static int ssai(const char *u) { if (!ssai_last()) return 0; const char *h = str
   size_t hl = strlen(host); return !strcmp(host, "dai.google.com") || (strstr(host, "stitcher") && strstr(host, "pluto.tv")) || (hl >= 10 && !strcmp(host + hl - 10, "uplynk.com")) || !strncmp(h, "jmp2.uk/plu-", 12); }
 /* a found stream into a channel's list (its lock held): on webOS 3/4 a plain one goes before the untried ad-inserted ones */
 static void add_stream(Stream *a, int *ns, int max, int next, const Stream *x) { if (*ns >= max) return;
+  for (int i = 0; i < *ns; i++) if (live_same_source(&a[i], x)) return;
   int at = *ns; if (!ssai(x->url)) for (int i = next; i < *ns; i++) if (ssai(a[i].url)) { at = i; break; }
   for (int i = *ns; i > at; i--) a[i] = a[i - 1]; a[at] = *x; (*ns)++; }
 static void kick(void);

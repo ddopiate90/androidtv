@@ -18,7 +18,7 @@ android {
     compileSdk 36
 
     defaultConfig {
-        applicationId APP_ID
+        applicationId (APP_ID + ".unifiedtv")
         minSdk 21
         targetSdk 35
         /* the version is the TV app's (pkg/appinfo.json): one train for every platform */
