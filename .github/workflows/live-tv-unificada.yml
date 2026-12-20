@@ -97,9 +97,12 @@ jobs:
           BT="$ORIGIN_BUILD/android/sdk/build-tools/35.0.0"
           "$BT/apksigner" verify --verbose "$APK"
           "$BT/aapt" dump badging "$APK" | grep -F "package: name='app.stremioorigin.tv.unifiedtv'"
+          "$BT/aapt" dump xmltree "$APK" AndroidManifest.xml > apk-manifest.txt
+          grep -F 'app.stremioorigin.tv.unifiedtv.apk' apk-manifest.txt
+          if grep -F '"app.stremioorigin.tv.apk"' apk-manifest.txt; then echo "Conflicting original provider authority"; exit 1; fi
           mkdir -p deliver
-          cp "$APK" deliver/Live-TV-Unificada-v0.1-test.apk
-          (cd deliver && shasum -a 256 Live-TV-Unificada-v0.1-test.apk > SHA256SUMS.txt)
+          cp "$APK" deliver/Live-TV-Unificada-v0.1.1-test.apk
+          (cd deliver && shasum -a 256 Live-TV-Unificada-v0.1.1-test.apk > SHA256SUMS.txt)
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
